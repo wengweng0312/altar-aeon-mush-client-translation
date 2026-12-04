@@ -43,6 +43,15 @@ def main():
     # repeated-row path.
     translate = module["translate"]
     globals_ = translate.__globals__
+    repeated_title = (
+        "The Northern Stone Chamber\n"
+        "The Northern Stone Chamber\n"
+        "A long passage runs past the weathered pillars and slowly\n"
+        "descends into the darkness beyond the chamber."
+    )
+    chunks = globals_["room_semantic_chunks"](repeated_title)
+    assert chunks[:2] == ["The Northern Stone Chamber"] * 2, chunks
+    assert len(chunks) == 3, chunks
     original_trailing = globals_["translate_trailing_independent_rows"]
     original_repeated = globals_["translate_repeated_line_block"]
     globals_["translate_trailing_independent_rows"] = lambda text, cache: "ROOM_TRAILING"

@@ -24,6 +24,7 @@ def main():
             "Astraeus": "阿斯特賴俄斯",
             "The Ranger Strag": "遊俠斯特拉格",
             "A Twinkle in Her Eye Jewelry and Lapidary": "眼眸閃耀珠寶與寶石工坊",
+            "Dream realm": "夢境領域",
         }
 
         original_translate_piece = worker.translate_piece
@@ -76,6 +77,22 @@ def main():
             assert worker.translate_quest_structured_block(quest, config) == (
                 "地點：鐵堡壘遊俠公會"
             )
+
+            worker.place_name_put("Dream realm 2", "夢境二部曲", "old_model", config)
+            numbered_quest = (
+                "Quest Name: Dream trial\nLocation: Dream realm 2\nArea Level: 28"
+            )
+            original_semantic = worker.translate_semantic_units
+            worker.translate_semantic_units = lambda units, *_: "夢境試煉"
+            try:
+                assert worker.translate(numbered_quest, config) == (
+                    "任務名稱：夢境試煉\n地點：夢境領域 2\n區域等級：28"
+                )
+            finally:
+                worker.translate_semantic_units = original_semantic
+            assert worker.translate_place_name("Dream realm 03", config, "where") == "夢境領域 03"
+            assert calls.count("Dream realm") == 1
+            assert "Dream realm 2" not in calls
 
             # Ctrl+Shift+Delete removes the canonical place implicated by a
             # recent whole-sentence row so the player can choose a new name.

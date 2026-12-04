@@ -1139,6 +1139,7 @@ RANGER_GUILD_PLACE = re.compile(
     r"^(.*?)(?:\s+)(?:Ranger's|Rangers'|Rangers)\s+Guild$", re.IGNORECASE
 )
 PLACE_URL_SUFFIX = re.compile(r"^(.*?)(\s+-\s+https?://\S+)$", re.IGNORECASE)
+PLACE_NUMBER_SUFFIX = re.compile(r"^(.+?)(\s+[0-9]+)$")
 
 
 def ensure_place_name_table(db):
@@ -1222,6 +1223,15 @@ def translate_place_name(source, c, origin):
         title, suffix = url_title.groups()
         translated_title = translate_place_name(title.strip(), c, str(origin) + "_url_title")
         return place_name_put(source, translated_title + suffix, origin, c)
+    numbered_place = PLACE_NUMBER_SUFFIX.fullmatch(source)
+    if numbered_place:
+        title, suffix = numbered_place.groups()
+        for candidate in (reviewed_phrase_translation(source), known):
+            if candidate and candidate.endswith(suffix) and numeric_items_preserved(source, candidate):
+                return candidate
+        # Resolve the title through the shared registry and keep the identifier
+        # out of inference. This also bypasses old entries that rewrote it.
+        return translate_place_name(title, c, origin) + suffix
     if known:
         return known
     reviewed = reviewed_phrase_translation(source)
@@ -2611,8 +2621,11 @@ def room_semantic_chunks(text):
         return semantic_sentence_chunks(text)
     prefix = semantic_sentence_chunks_preserving_repeated_rows(rows[:title_index])
     title = rows[title_index]
-    body = semantic_sentence_chunks_preserving_repeated_rows(rows[title_index + 1:])
-    return prefix + [title] + body
+    body_start = title_index + 1
+    while body_start < len(rows) and rows[body_start] == title:
+        body_start += 1
+    body = semantic_sentence_chunks_preserving_repeated_rows(rows[body_start:])
+    return prefix + rows[title_index:body_start] + body
 
 
 ROOM_UNIT_MARKER = re.compile(r"(?:\[\[ROOM_(\d+)\]\]|【房[间間]\s*(\d+)】)")
@@ -3581,6 +3594,10 @@ def is_put_item_block(text):
 
 
 def translate_cached_phrase(text, c):
+    name = str(text).strip().lower()
+    registered = c.get("incoming_entity_names", {}).get(name)
+    if registered is not None:
+        return registered
     """Translate one complete semantic field; never split it into reusable words."""
     reviewed = reviewed_phrase_translation(text)
     if reviewed:
@@ -3605,11 +3622,12 @@ def prefetch_cached_phrases(values, c):
     field_config["translation_cache_version"] = (
         int(c.get("translation_cache_version", 12)) * 1000 + STRUCTURED_FIELD_CACHE_VERSION
     )
+    registered = c.get("incoming_entity_names", {})
     missing = []
     seen = set()
     for value in values:
         value = str(value).strip()
-        if not value or value in seen:
+        if not value or value in seen or value.lower() in registered:
             continue
         seen.add(value)
         if cache_get(value, field_config) is None:
@@ -7798,6 +7816,82 @@ def translate(text,c):
     return result
 
 
+def prepare_incoming_entity_names(text, c):
+    """Lock names from reliable source fields before rendering an incoming block."""
+    identities = {}
+    for line in str(text).splitlines():
+        value = line.strip()
+        identity = mob_source_identity(value)
+        if identity:
+            name, context = identity
+            if not re.fullmatch(
+                r"(?:a|an|the)\s+" + re.escape(name) + r"\s+(?:"
+                r"(?:attacks|hits|strikes|bites|claws|scratches|stings|misses|dodges) you[.!]"
+                r"|is DEAD!|dies[.!]|(?:has )?arrived[.!]?|arrives[.!]"
+                r"|leaves (?:north|south|east|west|northeast|northwest|southeast|southwest|up|down)[.!]"
+                r")", value, re.I
+            ):
+                continue
+            identities.setdefault(("mob_types", name.lower()), name)
+            continue
+        identity = npc_source_identity(value)
+        if identity:
+            name, context = identity
+            if context in {"talk", "map", "group_add"} or (
+                name[0].isupper() and context in {"says", "asks", "yells", "whispers", "shouts", "exclaims"}
+            ):
+                if valid_entity_source_name(name):
+                    identities.setdefault(("npc_names", name.lower()), name)
+    if not identities:
+        return {}
+    db = cache_connection()
+    if db is None:
+        return {}
+    ensure_npc_name_tables(db)
+    names = {}
+    for (table, key), source_name in identities.items():
+        row = db.execute(f"SELECT translated_name FROM {table} WHERE source_name=?", (key,)).fetchone()
+        if row is None:
+            candidate = to_traditional_characters(translate_piece(source_name, c, force_robust=True)).strip()
+            valid = valid_mob_translation if table == "mob_types" else valid_npc_translation
+            if not valid(candidate):
+                raise RuntimeError("ENTITY_NAME_UNUSABLE")
+            db.execute(
+                f"INSERT OR IGNORE INTO {table}(source_name,translated_name,updated_at) VALUES(?,?,?)",
+                (key, candidate, int(time.time())),
+            )
+            db.commit()
+            row = db.execute(f"SELECT translated_name FROM {table} WHERE source_name=?", (key,)).fetchone()
+        canonical = row[0]
+        if table == "mob_types":
+            for article in ("a", "an", "the"):
+                names[f"{article} {key}"] = canonical
+        else:
+            names[key] = canonical
+    return names
+
+
+def translate_incoming(text, c):
+    """Translate or reuse a block after its identifiable names are registered."""
+    names = prepare_incoming_entity_names(text, c)
+    c = dict(c, incoming_entity_names=names)
+    cached = None if should_bypass_whole_block_cache(text) else cache_get(text, c)
+    if cached is not None:
+        result = normalize_npc_names(text, normalize_mining_events(text, cached))
+        if all(name in result for name in names.values()):
+            seed_structured_line_cache(text, result, c)
+            if result != cached:
+                cache_put(text, result, c)
+            mark_translation_engine("cache")
+            return result, True
+    result = to_traditional_characters(translate(text, c))
+    result = normalize_npc_names(text, normalize_mining_events(text, result))
+    if not all(name in result for name in names.values()):
+        raise RuntimeError("ENTITY_NAME_MISSING_FROM_RESULT")
+    cache_put(text, result, c)
+    return result, False
+
+
 def trace_record(request_id, status, source, result="", elapsed=0.0, error=""):
     """Local diagnostic record. Contains MUD text; never auto-shared."""
     try:
@@ -7886,25 +7980,12 @@ def run():
                     trace_record(rid, "CONTROL", raw, result, 0.0, "")
                     atomic_write(out, "OK\n" + result)
                     continue
-                c=config(); result=None if should_bypass_whole_block_cache(raw) else cache_get(raw,c)
-                if result is None:
-                    t=time.perf_counter()
-                    result=to_traditional_characters(translate(raw,c))
-                    result=normalize_mining_events(raw,result)
-                    result=normalize_npc_names(raw,result)
-                    elapsed=time.perf_counter()-t
+                t=time.perf_counter()
+                result, cache_hit = translate_incoming(raw, config())
+                elapsed=time.perf_counter()-t
+                if not cache_hit:
                     log("translated id=%s chars=%d in %.3fs"%(rid,len(raw),elapsed))
-                    trace_record(rid,"OK",raw,result,elapsed,"")
-                    cache_put(raw,result,c)
-                else:
-                    mark_translation_engine("cache")
-                    seed_structured_line_cache(raw, result, c)
-                    cached_result=result
-                    result=normalize_mining_events(raw,result)
-                    result=normalize_npc_names(raw,result)
-                    if result != cached_result:
-                        cache_put(raw,result,c)
-                    trace_record(rid,"CACHE",raw,result,0.0,"")
+                trace_record(rid,"CACHE" if cache_hit else "OK",raw,result,0.0 if cache_hit else elapsed,"")
                 atomic_write(out,"OK\n"+result)
             except Exception as e:
                 elapsed=(time.perf_counter()-t) if "t" in locals() else 0.0

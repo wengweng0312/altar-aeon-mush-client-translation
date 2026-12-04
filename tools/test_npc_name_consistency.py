@@ -249,6 +249,47 @@ def main() -> None:
         module.CACHE_CONNECTION.close()
         module.CACHE_CONNECTION = None
 
+        # Drive the production incoming entry point with a new creature and NPC.
+        candidate_calls = []
+        original_translate = module.translate
+        original_piece = module.translate_piece
+
+        def fake_piece(source, _config, **_kwargs):
+            candidate_calls.append(source)
+            return {"quartz stalker": "石英追獵者", "Veylorn": "維洛恩"}[source]
+
+        def render(source, settings):
+            if source.startswith("Veylorn"):
+                protected, occurrences = module.protect_known_entity_names(source)
+                assert "Veylorn" not in protected
+                return module.restore_known_entity_names(occurrences[0][0] + "說：「你好。」", occurrences)
+            return original_translate(source, settings)
+
+        module.translate_piece = fake_piece
+        module.translate = render
+        try:
+            death = "A quartz stalker is DEAD!"
+            arrival = "A quartz stalker has arrived."
+            module.cache_put(death, "石英潛伏者死了！", config)
+            module.cache_put("ITEM_FIELD_V%d:A quartz stalker" % module.STRUCTURED_FIELD_CACHE_VERSION,
+                             "石英跟蹤者", config)
+            assert module.translate_incoming(death, config) == ("石英追獵者死了！", False)
+            assert module.translate_incoming(arrival, config)[0] == "石英追獵者來了。"
+            greeting = "Veylorn says, 'Hello.'"
+            assert module.translate_incoming(greeting, config)[0] == "維洛恩說：「你好。」"
+            module.CACHE_CONNECTION.close()
+            module.CACHE_CONNECTION = None
+            assert module.translate_incoming(death, config)[0] == "石英追獵者死了！"
+            assert module.translate_incoming(greeting, config) == ("維洛恩說：「你好。」", True)
+            assert module.translate_incoming("Veylorn asks, 'Ready?'", config)[0] == "維洛恩說：「你好。」"
+            assert candidate_calls == ["quartz stalker", "Veylorn"], candidate_calls
+            assert module.prepare_incoming_entity_names("A stone bridge is above the river.", config) == {}
+        finally:
+            module.translate = original_translate
+            module.translate_piece = original_piece
+            module.CACHE_CONNECTION.close()
+            module.CACHE_CONNECTION = None
+
     print("NPC_NAME_CONSISTENCY_OK proper=locked mob_type=locked old_cache=normalized recent_reset=yes")
 
 
