@@ -334,7 +334,11 @@ try {
         Stop-WithMessage "The downloaded file failed SHA-256 verification. The update was cancelled."
     }
 
-    Expand-Archive -LiteralPath $downloadPath -DestinationPath $stageRoot -Force
+    # The stage is a fresh directory. Use the two-argument .NET Framework
+    # overload so Windows PowerShell 5.1 does not depend on Expand-Archive's
+    # handling of the newer overwrite overload.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($downloadPath, $stageRoot)
     $required = @(
         "worlds\plugins\Translation_Mode.xml",
         "worlds\plugins\translation_bridge\translation_worker.py",
