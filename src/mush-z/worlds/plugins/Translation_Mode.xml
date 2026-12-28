@@ -1857,6 +1857,8 @@ local function expire_requests()
     -- 35 seconds at a 100 ms timer. Worker has its own 25-second timeout and returns ERR for English fallback.
     if r.ticks >= 350 then
       log("TIMEOUT request=" .. tostring(n), true)
+      -- Unclaimed requests no longer need model work after English fallback.
+      os.remove(inbox .. "/req_" .. n .. ".txt")
       if enabled and r.kind == "outgoing_chat" then
         outgoing_request_id = nil
         speak("Message translation timed out. Original input kept.")

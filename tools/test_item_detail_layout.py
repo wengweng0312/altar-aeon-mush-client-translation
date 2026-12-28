@@ -82,6 +82,17 @@ def main() -> None:
     module.cache_get = lambda source, config: None
     module.cache_put = lambda source, translated, config: None
     module.translate_piece = lambda source, config, **kwargs: "譯：" + source
+    # An old cache can swap values between fields and still pass the block total.
+    field_cache_version = module.STRUCTURED_FIELD_CACHE_VERSION
+    cached_fields = {
+        f"ITEM_FIELD_V{field_cache_version}:Level: 28": "等級：8",
+        f"ITEM_FIELD_V{field_cache_version}:Weight: 8 ARTIFACT LIGHT GLOW": "重量：28",
+    }
+    module.cache_get = lambda source, config: cached_fields.get(source)
+    repaired_rows = module.translate_item_detail_line(source, {}).splitlines()
+    assert repaired_rows[1] == "等級：28", repaired_rows
+    assert repaired_rows[4].startswith("重量：8"), repaired_rows
+    module.cache_get = lambda source, config: None
     translated_total = module.translate_item_detail_line(total_levels, {})
     assert translated_total and len(translated_total.splitlines()) >= 10, translated_total
     assert "總等級：61（另含 20 級盜賊）" in translated_total

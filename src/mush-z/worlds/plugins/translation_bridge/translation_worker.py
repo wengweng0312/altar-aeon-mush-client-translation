@@ -1,6 +1,7 @@
 # Mush-Z asynchronous translation worker - LMT-60 1.7B Q4 live integration
 # Minimal first-run build: preserve inbox/outbox/cache protocol; replace MADLAD with persistent llama-server.
 import base64, ctypes, hashlib, importlib.util, json, locale, os, platform, re, sqlite3, subprocess, sys, threading, time, urllib.request
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import median
@@ -307,6 +308,9 @@ SEMANTIC_EVENT_PATTERNS = (
     ("sniffs_air", re.compile(r"^(\s*)(.+?) sniffs the air, as though catching a nearby scent\.(\s*)$", re.I)),
     ("actor_dead", re.compile(r"^(\s*)(.+?) is DEAD!(\s*)$", re.I)),
     ("actor_arrived", re.compile(r"^(\s*)(.+?) has arrived\.(\s*)$", re.I)),
+    ("mob_attack", re.compile(
+        r"^(\s*)((?:a|an|the) [A-Za-z'’ -]+?) attacks you"
+        r"(?: from the (north|south|east|west|northeast|northwest|southeast|southwest))?([.!])(\s*)$", re.I)),
     ("throw_shadow", re.compile(r"^(\s*)You throw (.+?) at (.+?)(, but miss)?!(\s*)$", re.I)),
     ("no_loot", re.compile(r"^(\s*)You see nothing left to loot from the corpse of (.+?)\.(\s*)$", re.I)),
     ("block_attack", re.compile(r"^(\s*)You block (?:his|her|its|their) attack\.(\s*)$", re.I)),
@@ -763,6 +767,19 @@ def deterministic_translate(text):
     source = str(text)
     if "\n" in source or "\r" in source:
         return None
+    command_hint = re.fullmatch(
+        r"""Type (['"])([a-z]+(?: [a-z]+)*)\1 only after you have the brass key\.""",
+        source.strip(), re.I,
+    )
+    if command_hint:
+        return f"取得黃銅鑰匙後才能輸入「{command_hint[2]}」。"
+    gate_status = re.fullmatch(
+        r"The (north|south|east|west) gate is not unlocked\. You have ([0-9]+) hit points and ([0-9]+) mana\.",
+        source.strip(), re.I,
+    )
+    if gate_status:
+        direction, health, mana = gate_status.groups()
+        return f"{SCAN_DIRECTIONS[direction.lower()]}門尚未解鎖。你有 {health} 點生命值和 {mana} 點法力值。"
     global GAME_GLOSSARY
     if GAME_GLOSSARY is None:
         try:
@@ -1338,6 +1355,7 @@ MOB_UNSAFE_LEARNING_CONTEXTS = {
     "watches", "concentrates", "stands", "sits", "stretches",
 }
 NPC_PROTECTION_MARKER = re.compile(r"ZXQNPC(\d{4})QXZ")
+TEMPORARY_ENTITY_NAMES = ContextVar("temporary_entity_names", default=())
 ENTITY_SOURCE_STOPWORDS = {
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
     "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
@@ -1358,7 +1376,7 @@ def valid_entity_source_name(value):
 def contaminated_mob_translation(value):
     """Movement grammar must never become part of a persistent mob name."""
     return bool(re.search(
-        r"(?:往|向)(?:上|下|北|南|東|西|前|後)(?:方)?|離開|前往|抵達|到達|來了|"
+        r"(?:往|向|從|由)(?:上|下|北|南|東|西|前|後)(?:方|面)?|向你發起|離開|前往|抵達|到達|來了|"
         r"(?:正|正在)?(?:專注|仔細|緊緊|默默)地?$",
         str(value), re.I,
     ))
@@ -1403,7 +1421,7 @@ def ensure_npc_name_tables(db):
 def protect_known_entity_names(source):
     """Protect confirmed entities and exactly quoted skill names with markers."""
     db = cache_connection()
-    rows = []
+    rows = list(TEMPORARY_ENTITY_NAMES.get())
     if db is not None:
         ensure_npc_name_tables(db)
         rows.extend((name, translated, "npc") for name, translated in
@@ -1615,6 +1633,7 @@ def normalize_npc_names(source, translated):
         ensure_npc_name_tables(db)
         source_lines = str(source).replace("\r\n", "\n").replace("\r", "\n").split("\n")
         result_lines = str(translated).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        temporary = {(name.lower(), kind) for name, _, kind in TEMPORARY_ENTITY_NAMES.get()}
         if len(source_lines) == len(result_lines):
             for index, source_line in enumerate(source_lines):
                 identity = npc_source_identity(source_line)
@@ -1622,6 +1641,8 @@ def normalize_npc_names(source, translated):
                     continue
                 english_name, context = identity
                 key = english_name.lower()
+                if (key, "npc") in temporary:
+                    continue
                 span = translated_npc_span(result_lines[index], context)
                 if not span:
                     continue
@@ -1649,6 +1670,8 @@ def normalize_npc_names(source, translated):
                 if context in MOB_UNSAFE_LEARNING_CONTEXTS:
                     continue
                 key = english_name.lower()
+                if (key, "mob") in temporary:
+                    continue
                 span = translated_mob_span(result_lines[index], context)
                 if not span:
                     continue
@@ -2068,6 +2091,35 @@ def numeric_items_preserved(source, translated):
     return True
 
 
+STATUS_FIELD_NAMES = {
+    "health": "hp", "hp": "hp", "hit points": "hp", "血量": "hp", "生命值": "hp",
+    "mana": "mp", "mp": "mp", "法力": "mp", "法力值": "mp",
+    "move": "move", "movement": "move", "移動": "move", "移動力": "move",
+}
+
+
+def labeled_status_values(text):
+    """Recognize a complete flat HP/MP/movement readout."""
+    fields = re.split(r"[,，、;；]\s*(?=[A-Za-z\u3400-\u9fff])", text)
+    if len(fields) != 3:
+        return None
+    values = {}
+    compact = not re.search(r"[:：]", text)
+    for field in fields:
+        pattern = (
+            r"\s*([\u3400-\u9fff]+)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\s*[。.]?\s*"
+            if compact else r"\s*([^:：]+?)\s*[:：]\s*(\d{1,3}(?:,\d{3})+|\d+)\s*"
+        )
+        match = re.fullmatch(pattern, field)
+        if not match:
+            return None
+        name = STATUS_FIELD_NAMES.get(match[1].lower())
+        if name is None or name in values:
+            return None
+        values[name] = numeric_values(match[2])[0]
+    return values
+
+
 def translation_sanity_ok(source, translated):
     s = " ".join(str(source).split())
     t = " ".join(str(translated).split())
@@ -2190,6 +2242,10 @@ def translation_sanity_ok(source, translated):
     source_numbers = numeric_values(s)
     if (len(source_numbers) >= 3 or (block_kind and source_numbers)) and not numeric_items_preserved(s, t):
         return False, "numeric_items_missing"
+    if len(source_numbers) == 3 and (status_source := labeled_status_values(s)) is not None:
+        status_result = labeled_status_values(t)
+        if status_result is not None and status_source != status_result:
+            return False, "status_field_value_mismatch"
     # Detect the pathological decoder loop without rejecting normal repeated
     # words.  Three consecutive copies of a 12+ character phrase are not a
     # legitimate translation unless the game itself emitted the same complete
@@ -2865,7 +2921,8 @@ def reviewed_phrase_translation(text):
     return PHRASE_GLOSSARY.get(str(text).strip().lower())
 
 
-def translate_piece(text, c, depth=0, force_robust=False, force_simple=False, allow_cloud=True):
+def translate_piece(text, c, depth=0, force_robust=False, force_simple=False, allow_cloud=True,
+                    retry=True):
     reviewed_phrase = reviewed_phrase_translation(text)
     if reviewed_phrase:
         return reviewed_phrase
@@ -2879,6 +2936,8 @@ def translate_piece(text, c, depth=0, force_robust=False, force_simple=False, al
     try:
         return completion_once(text, c, 384, force_robust, force_simple)
     except Exception as error:
+        if not retry:
+            raise
         if not force_simple:
             # Retry the same complete block with the official raw STP before
             # splitting.  This catches any chat-template-specific failure.
@@ -3486,9 +3545,15 @@ def translate_item_detail_line(line, c):
     for field in fields:
         cache_source = "ITEM_FIELD_V%d:%s" % (STRUCTURED_FIELD_CACHE_VERSION, field)
         translated = cache_get(cache_source, c)
+        has_numbers = bool(numeric_values(field))
+        if translated is not None and has_numbers and not numeric_items_preserved(field, translated):
+            translated = None
         if translated is None:
             translated = translate_item_detail_field(field, c)
-            cache_put(cache_source, translated, c)
+            if has_numbers and not numeric_items_preserved(field, translated):
+                translated = field
+            else:
+                cache_put(cache_source, translated, c)
         output.append(translated)
     for sentence in trailing:
         translated = translate_semantic_event_line(sentence, c)
@@ -5474,6 +5539,12 @@ def translate_semantic_event_line(line, c):
     if kind == "actor_arrived":
         indent, actor, trailing = groups
         return "%s%s來了。%s" % (indent, translate_cached_phrase(actor, c), trailing)
+    if kind == "mob_attack":
+        indent, actor, direction, punctuation, trailing = groups
+        origin = f"從{SCAN_DIRECTIONS[direction.lower()]}方" if direction else ""
+        return "%s%s%s攻擊你%s%s" % (
+            indent, translate_cached_phrase(actor, c), origin, "！" if punctuation == "!" else "。", trailing,
+        )
     if kind == "throw_shadow":
         indent, projectile, target, missed, trailing = groups
         template = "你向%s投出%s，但沒有命中！" if missed else "你向%s投出%s！"
@@ -5633,7 +5704,7 @@ def prefetch_semantic_event_fields(lines, c):
         elif kind == "blade_reaction": values.append(groups[1])
         elif kind == "damage_other": values.extend((groups[1], groups[2], groups[4]))
         elif kind == "aura_fades": values.append(groups[2])
-        elif kind in {"actor_white_aura", "restored_health", "starts_following_you", "stops_following_you", "group_add", "group_member", "group_left", "stops_resting", "teleport_vanish", "teleport_appear", "unique_item", "actor_here", "actor_darkened", "actor_dead", "actor_arrived", "mortally_wounded", "keeps_bleeding", "stops_bleeding", "anticipates_bloodletting", "trip_fly_recovery", "trip_avoided", "too_weak_to_attack", "collapses_branches", "sprays_webs"}: values.append(groups[1])
+        elif kind in {"actor_white_aura", "restored_health", "starts_following_you", "stops_following_you", "group_add", "group_member", "group_left", "stops_resting", "teleport_vanish", "teleport_appear", "unique_item", "actor_here", "actor_darkened", "actor_dead", "actor_arrived", "mob_attack", "mortally_wounded", "keeps_bleeding", "stops_bleeding", "anticipates_bloodletting", "trip_fly_recovery", "trip_avoided", "too_weak_to_attack", "collapses_branches", "sprays_webs"}: values.append(groups[1])
         elif kind == "parry": values.extend((groups[1], groups[2]))
         elif kind == "get_gold_from": values.append(groups[2])
         elif kind == "gives_you": values.extend(groups[1:3])
@@ -7816,7 +7887,7 @@ def translate(text,c):
     return result
 
 
-def prepare_incoming_entity_names(text, c):
+def prepare_incoming_entity_names(text, c, temporary=None):
     """Lock names from reliable source fields before rendering an incoming block."""
     identities = {}
     for line in str(text).splitlines():
@@ -7827,6 +7898,7 @@ def prepare_incoming_entity_names(text, c):
             if not re.fullmatch(
                 r"(?:a|an|the)\s+" + re.escape(name) + r"\s+(?:"
                 r"(?:attacks|hits|strikes|bites|claws|scratches|stings|misses|dodges) you[.!]"
+                r"|attacks you from the (?:north|south|east|west|northeast|northwest|southeast|southwest)[.!]"
                 r"|is DEAD!|dies[.!]|(?:has )?arrived[.!]?|arrives[.!]"
                 r"|leaves (?:north|south|east|west|northeast|northwest|southeast|southwest|up|down)[.!]"
                 r")", value, re.I
@@ -7852,17 +7924,32 @@ def prepare_incoming_entity_names(text, c):
     for (table, key), source_name in identities.items():
         row = db.execute(f"SELECT translated_name FROM {table} WHERE source_name=?", (key,)).fetchone()
         if row is None:
-            candidate = to_traditional_characters(translate_piece(source_name, c, force_robust=True)).strip()
             valid = valid_mob_translation if table == "mob_types" else valid_npc_translation
-            if not valid(candidate):
-                raise RuntimeError("ENTITY_NAME_UNUSABLE")
-            db.execute(
-                f"INSERT OR IGNORE INTO {table}(source_name,translated_name,updated_at) VALUES(?,?,?)",
-                (key, candidate, int(time.time())),
-            )
-            db.commit()
-            row = db.execute(f"SELECT translated_name FROM {table} WHERE source_name=?", (key,)).fetchone()
-        canonical = row[0]
+            try:
+                name_config = dict(c, request_timeout_seconds=3)
+                candidate = to_traditional_characters(
+                    translate_piece(source_name, name_config, force_robust=True, retry=False)
+                ).strip()
+                if not valid(candidate):
+                    raise RuntimeError("ENTITY_NAME_UNUSABLE")
+            except Exception as error:
+                if temporary is None:
+                    raise
+                log(f"entity name translation deferred: {type(error).__name__}", True)
+                kind = "mob" if table == "mob_types" else "npc"
+                temporary.append((key, source_name, kind))
+                canonical = source_name
+            else:
+                db.execute(
+                    f"INSERT OR IGNORE INTO {table}(source_name,translated_name,updated_at) VALUES(?,?,?)",
+                    (key, candidate, int(time.time())),
+                )
+                db.commit()
+                canonical = db.execute(
+                    f"SELECT translated_name FROM {table} WHERE source_name=?", (key,)
+                ).fetchone()[0]
+        else:
+            canonical = row[0]
         if table == "mob_types":
             for article in ("a", "an", "the"):
                 names[f"{article} {key}"] = canonical
@@ -7873,8 +7960,20 @@ def prepare_incoming_entity_names(text, c):
 
 def translate_incoming(text, c):
     """Translate or reuse a block after its identifiable names are registered."""
-    names = prepare_incoming_entity_names(text, c)
+    temporary = []
+    names = prepare_incoming_entity_names(text, c, temporary)
     c = dict(c, incoming_entity_names=names)
+    if temporary:
+        # A later successful lookup must not reuse a provisional field or block.
+        c["translation_cache_enabled"] = False
+    previous_scope = TEMPORARY_ENTITY_NAMES.set(temporary)
+    try:
+        return render_incoming(text, c, names)
+    finally:
+        TEMPORARY_ENTITY_NAMES.reset(previous_scope)
+
+
+def render_incoming(text, c, names):
     cached = None if should_bypass_whole_block_cache(text) else cache_get(text, c)
     if cached is not None:
         result = normalize_npc_names(text, normalize_mining_events(text, cached))
@@ -7986,8 +8085,11 @@ def run():
                 if not cache_hit:
                     log("translated id=%s chars=%d in %.3fs"%(rid,len(raw),elapsed))
                 trace_record(rid,"CACHE" if cache_hit else "OK",raw,result,0.0 if cache_hit else elapsed,"")
-                atomic_write(out,"OK\n"+result)
+                if job.is_file():
+                    atomic_write(out,"OK\n"+result)
             except Exception as e:
+                if not job.is_file():
+                    continue
                 elapsed=(time.perf_counter()-t) if "t" in locals() else 0.0
                 log("request %s ERROR %r"%(rid,e),True)
                 try: trace_record(rid,"ERROR",raw if "raw" in locals() else "","",elapsed,repr(e))

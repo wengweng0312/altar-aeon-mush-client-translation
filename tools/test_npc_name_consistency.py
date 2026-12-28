@@ -256,6 +256,11 @@ def main() -> None:
 
         def fake_piece(source, _config, **_kwargs):
             candidate_calls.append(source)
+            if source == "lunar crawler":
+                assert _config["request_timeout_seconds"] == 3 and _kwargs["retry"] is False
+                if candidate_calls.count(source) == 1:
+                    raise TimeoutError("simulated")
+                return "月光爬行怪"
             return {"quartz stalker": "石英追獵者", "Veylorn": "維洛恩"}[source]
 
         def render(source, settings):
@@ -283,6 +288,15 @@ def main() -> None:
             assert module.translate_incoming(greeting, config) == ("維洛恩說：「你好。」", True)
             assert module.translate_incoming("Veylorn asks, 'Ready?'", config)[0] == "維洛恩說：「你好。」"
             assert candidate_calls == ["quartz stalker", "Veylorn"], candidate_calls
+            attack = "A lunar crawler attacks you!"
+            assert module.translate_incoming(attack, config) == ("lunar crawler攻擊你！", False)
+            assert module.cache_get(attack, config) is None
+            assert module.cache_connection().execute(
+                "SELECT 1 FROM mob_types WHERE source_name='lunar crawler'"
+            ).fetchone() is None
+            assert module.translate_incoming(attack, config)[0] == "月光爬行怪攻擊你！"
+            assert module.translate_incoming("A lunar crawler is DEAD!", config)[0] == "月光爬行怪死了！"
+            assert candidate_calls.count("lunar crawler") == 2
             assert module.prepare_incoming_entity_names("A stone bridge is above the river.", config) == {}
         finally:
             module.translate = original_translate
